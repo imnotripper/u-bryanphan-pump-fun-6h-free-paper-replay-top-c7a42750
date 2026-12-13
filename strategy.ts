@@ -111,11 +111,11 @@ export const DEFAULT_PARAMS: Params = {
   exposureCapSol: 2.5,
 };
 
-const LAMPORTS = 1e9;
+const LAMPORTS_PER_SOL = 1e9;
 /** Protocol 95 bps + creator 30 bps, the fallback curve fee. */
-const CURVE_FEE = 0.0125;
+const CURVE_FEE_SHARE = 0.0125;
 
-interface Print {
+interface Tick {
   slot: number;
   isBuy: boolean;
   sol: number;
@@ -123,14 +123,14 @@ interface Print {
   price: number;
 }
 
-interface CoinTape {
+interface Tape {
   seenCreate: boolean;
-  prints: Print[];
+  ticks: Tick[];
   entriesUsed: number;
   cooldownUntil: number;
 }
 
-interface BookEntry {
+interface Position {
   openedSlot: number;
   peakValueSol: number;
   spentSol: number;
@@ -146,252 +146,247 @@ interface Signal {
 }
 
 export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
-  const p = params;
-  const tapes = new Map<Pubkey, CoinTape>();
-  const book = new Map<Pubkey, BookEntry>();
-  // Keep a little history before the lookback so the anchor price (the
+  const cfg = params;
+  const tapes = new Map<Pubkey, Tape>();
+  const book = new Map<Pubkey, Position>();
+  // Retain a few slots beyond the lookback so the anchor tick (the
   // last print at or before the window start) survives pruning.
-  const keepSlots = p.lookback + 5;
+  const keepSlots = cfg.lookback + 5;
 
-  const tapeFor = (mint: Pubkey): CoinTape => {
-    let tape = tapes.get(mint);
-    if (tape === undefined) {
-      tape = { seenCreate: false, prints: [], entriesUsed: 0, cooldownUntil: -1 };
-      tapes.set(mint, tape);
-    }
-    return tape;
+  const tapeFor = (mint: Pubkey): Tape => {
+    const existing = tapes.get(mint);
+    if (existing !== undefined) return existing;
+    const fresh: Tape = { seenCreate: false, ticks: [], entriesUsed: 0, cooldownUntil: -1 };
+    tapes.set(mint, fresh);
+    return fresh;
   };
 
   /**
-   * Score a coin's tape for a fresh entry. Returns null when any gate
-   * fails; otherwise a strength used to rank competing signals.
+   * Score one coin's tape for a fresh entry: null when any gate
+   * fails, otherwise a strength used to rank competing signals.
    */
-  const entrySignal = (tape: CoinTape, now: number, reserveSol: number): number | null => {
+  const scoreEntry = (tape: Tape, now: number, reserveSol: number): number | null => {
     if (!tape.seenCreate) return null;
-    if (reserveSol < p.reserveFloorSol || reserveSol > p.reserveCeilSol) return null;
-    const windowStart = now - p.lookback;
-    const windowMid = now - p.lookback / 2;
-    let anchorPrice = 0;
-    let netInflow = 0;
-    let freshInflow = 0; // newer half only: traction must be current
-    let buyCount = 0;
-    let highPrice = 0;
-    let lastPrice = 0;
+    if (reserveSol < cfg.reserveFloorSol || reserveSol > cfg.reserveCeilSol) return null;
+    const windowStart = now - cfg.lookback;
+    const windowMid = now - cfg.lookback / 2;
+    let anchor = 0;
+    let net = 0;
+    let freshNet = 0; // newer half only: traction must be current
+    let buys = 0;
+    let high = 0;
+    let last = 0;
     const buyers = new Set<string>();
-    for (const print of tape.prints) {
-      if (print.slot <= windowStart) {
-        anchorPrice = print.price;
+    for (const tick of tape.ticks) {
+      if (tick.slot <= windowStart) {
+        anchor = tick.price;
         continue;
       }
-      if (anchorPrice === 0) anchorPrice = print.price;
-      const signed = print.isBuy ? print.sol : -print.sol;
-      netInflow += signed;
-      if (print.slot > windowMid) freshInflow += signed;
-      if (print.isBuy) {
-        buyCount += 1;
-        buyers.add(print.wallet);
+      if (anchor === 0) anchor = tick.price;
+      const flow = tick.isBuy ? tick.sol : -tick.sol;
+      net += flow;
+      if (tick.slot > windowMid) freshNet += flow;
+      if (tick.isBuy) {
+        buys += 1;
+        buyers.add(tick.wallet);
       }
-      if (print.price > highPrice) highPrice = print.price;
-      lastPrice = print.price;
+      if (tick.price > high) high = tick.price;
+      last = tick.price;
     }
-    if (buyCount < p.minBuys || buyers.size < p.minBuyers) return null;
-    if (netInflow < p.minNetInflowSol || freshInflow <= 0) return null;
-    if (anchorPrice <= 0 || lastPrice <= 0) return null;
-    const rise = lastPrice / anchorPrice - 1;
-    if (rise < p.minRise || rise > p.maxRise) return null;
-    if (lastPrice < highPrice * p.nearHighShare) return null;
-    return netInflow * Math.sqrt(buyers.size);
+    if (buys < cfg.minBuys || buyers.size < cfg.minBuyers) return null;
+    if (net < cfg.minNetInflowSol || freshNet <= 0) return null;
+    if (anchor <= 0 || last <= 0) return null;
+    const rise = last / anchor - 1;
+    if (rise < cfg.minRise || rise > cfg.maxRise) return null;
+    if (last < high * cfg.nearHighShare) return null;
+    return net * Math.sqrt(buyers.size);
   };
 
-  /** Net SOL flow over the trailing `slots`, for pyramid-add gating. */
-  const recentFlow = (tape: CoinTape, now: number, slots: number): number => {
-    let net = 0;
-    for (let i = tape.prints.length - 1; i >= 0; i -= 1) {
-      const print = tape.prints[i]!;
-      if (print.slot <= now - slots) break;
-      net += print.isBuy ? print.sol : -print.sol;
+  /** Net SOL flow across the trailing `slots`, gating pyramid adds. */
+  const flowOver = (tape: Tape, now: number, slots: number): number => {
+    let total = 0;
+    for (let i = tape.ticks.length - 1; i >= 0; i -= 1) {
+      const tick = tape.ticks[i]!;
+      if (tick.slot <= now - slots) break;
+      total += tick.isBuy ? tick.sol : -tick.sol;
     }
-    return net;
+    return total;
   };
 
   return {
     onBatch(state: BotState, batch: Batch): OrderInput[] {
       const now = batch.slot;
 
-      // Fold this batch's events into the tapes.
-      const tradedNow: Pubkey[] = [];
+      // Fold this batch's events into the per-coin tapes.
+      const traded: Pubkey[] = [];
       const tradedSet = new Set<Pubkey>();
       for (const event of batch.events) {
         if (event.event === 'CreateEvent') {
           tapeFor(event.mint).seenCreate = true;
         } else if (event.event === 'TradeEvent') {
-          tapeFor(event.mint).prints.push({
+          tapeFor(event.mint).ticks.push({
             slot: event.slot,
             isBuy: event.is_buy,
-            sol: Number(event.sol_amount) / LAMPORTS,
+            sol: Number(event.sol_amount) / LAMPORTS_PER_SOL,
             wallet: event.user,
             price: Number(event.virtual_quote_reserves) / Number(event.virtual_token_reserves),
           });
           if (!tradedSet.has(event.mint)) {
             tradedSet.add(event.mint);
-            tradedNow.push(event.mint);
+            traded.push(event.mint);
           }
         }
       }
-      for (const mint of tradedNow) {
-        const prints = tapes.get(mint)!.prints;
+      for (const mint of traded) {
+        const ticks = tapes.get(mint)!.ticks;
         let drop = 0;
-        while (drop < prints.length && prints[drop]!.slot <= now - keepSlots) drop += 1;
-        if (drop > 0) prints.splice(0, drop);
+        while (drop < ticks.length && ticks[drop]!.slot <= now - keepSlots) drop += 1;
+        if (drop > 0) ticks.splice(0, drop);
       }
 
       const marks = new Map(batch.marks.map((mark) => [mark.mint, mark] as const));
-      const pendingCount = new Map<Pubkey, number>();
+      const pendingByMint = new Map<Pubkey, number>();
       const sellPending = new Set<Pubkey>();
       for (const pending of state.pending.values()) {
-        pendingCount.set(pending.order.mint, (pendingCount.get(pending.order.mint) ?? 0) + 1);
+        pendingByMint.set(pending.order.mint, (pendingByMint.get(pending.order.mint) ?? 0) + 1);
         if (pending.order.side === 'sell') sellPending.add(pending.order.mint);
       }
 
       const orders: OrderInput[] = [];
       const orderCap = state.hello.caps.max_orders_per_batch;
-      const txFeeSol = Number(state.txFeeLamports()) / LAMPORTS;
+      const txFee = Number(state.txFeeLamports()) / LAMPORTS_PER_SOL;
 
-      // Exits first, always: a held coin that trips a stop leaves
+      // Exits first, always: a held coin tripping a stop leaves
       // before any new money is committed in the same batch.
-      for (const [mint, entry] of book) {
-        const holding = state.positions.get(mint);
-        if (holding === undefined) {
-          if (!pendingCount.has(mint)) {
+      for (const [mint, pos] of book) {
+        const held = state.positions.get(mint);
+        if (held === undefined) {
+          if (!pendingByMint.has(mint)) {
             book.delete(mint);
             const tape = tapeFor(mint);
-            if (entry.everFilled) {
-              tape.cooldownUntil = now + p.cooldownSlots;
+            if (pos.everFilled) {
+              tape.cooldownUntil = now + cfg.cooldownSlots;
             } else {
-              // The probe never filled (rejected/failed): refund the
+              // Probe never filled (rejected/failed): refund the
               // entry allowance so the coin is not burned for nothing.
               tape.entriesUsed = Math.max(0, tape.entriesUsed - 1);
             }
           }
           continue;
         }
-        entry.everFilled = true;
+        pos.everFilled = true;
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete) continue;
         const mark = marks.get(mint);
-        const virtualQuote = mark ? Number(mark.virtual_quote_reserves) : Number(curve.virtual_quote_reserves);
-        const virtualToken = mark ? Number(mark.virtual_token_reserves) : Number(curve.virtual_token_reserves);
-        const tokens = Number(holding.token_amount);
-        // What a full sell would net right now, curve fee and tx fee in.
-        const exitValueSol = ((tokens * virtualQuote) / (virtualToken + tokens) / LAMPORTS) * (1 - CURVE_FEE) - txFeeSol;
-        const costSol = Number(holding.cost_lamports) / LAMPORTS;
-        if (exitValueSol > entry.peakValueSol) entry.peakValueSol = exitValueSol;
+        const vQuote = mark ? Number(mark.virtual_quote_reserves) : Number(curve.virtual_quote_reserves);
+        const vToken = mark ? Number(mark.virtual_token_reserves) : Number(curve.virtual_token_reserves);
+        const tokens = Number(held.token_amount);
+        // What a full sell nets right now, curve fee and tx fee in.
+        const exitValue = ((tokens * vQuote) / (vToken + tokens) / LAMPORTS_PER_SOL) * (1 - CURVE_FEE_SHARE) - txFee;
+        const cost = Number(held.cost_lamports) / LAMPORTS_PER_SOL;
+        if (exitValue > pos.peakValueSol) pos.peakValueSol = exitValue;
 
-        let shouldExit = entry.exitSent;
-        if (!shouldExit && exitValueSol < costSol * (1 - p.stopLoss)) shouldExit = true;
-        if (
-          !shouldExit &&
-          entry.peakValueSol >= costSol * (1 + p.trailArmGain) &&
-          exitValueSol < entry.peakValueSol * (1 - p.trailGiveback)
-        ) {
-          shouldExit = true;
+        let exitNow = pos.exitSent;
+        if (!exitNow && exitValue < cost * (1 - cfg.stopLoss)) exitNow = true;
+        const trailArmed = pos.peakValueSol >= cost * (1 + cfg.trailArmGain);
+        if (!exitNow && trailArmed && exitValue < pos.peakValueSol * (1 - cfg.trailGiveback)) {
+          exitNow = true;
         }
-        if (!shouldExit && now - entry.openedSlot > p.maxHoldSlots && exitValueSol < costSol * (1 + p.stallGain)) {
-          shouldExit = true;
-        }
-        if (!shouldExit || sellPending.has(mint) || orders.length >= orderCap) continue;
-        entry.exitSent = true;
+        const stalled = now - pos.openedSlot > cfg.maxHoldSlots && exitValue < cost * (1 + cfg.stallGain);
+        if (!exitNow && stalled) exitNow = true;
+        if (!exitNow || sellPending.has(mint) || orders.length >= orderCap) continue;
+        pos.exitSent = true;
         orders.push({
           side: 'sell',
           mint,
-          token_amount: holding.token_amount,
+          token_amount: held.token_amount,
           max_slippage_bps: 10_000,
         });
       }
 
-      // Gather entry candidates and pyramid adds among coins that
-      // traded this batch, then spend scarce slots on the strongest.
-      let freeSol = Number(state.freeCashLamports()) / LAMPORTS;
+      // Entry signals and pyramid adds among coins that traded this
+      // batch; scarce slots go to the strongest tape, adds first.
+      let cash = Number(state.freeCashLamports()) / LAMPORTS_PER_SOL;
       let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
-      let exposureSol = 0;
-      for (const [mint, entry] of book) {
-        const chainCost = Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS;
-        exposureSol += Math.max(entry.spentSol, chainCost);
+      let exposure = 0;
+      for (const [mint, pos] of book) {
+        const chainCost = Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS_PER_SOL;
+        exposure += Math.max(pos.spentSol, chainCost);
       }
 
-      const candidates: Signal[] = [];
+      const signals: Signal[] = [];
       const adds: Pubkey[] = [];
-      for (const mint of tradedNow) {
+      for (const mint of traded) {
         const curve = state.curves.get(mint);
-        if (curve === undefined || curve.complete || pendingCount.has(mint)) continue;
+        if (curve === undefined || curve.complete || pendingByMint.has(mint)) continue;
         const tape = tapes.get(mint)!;
-        const entry = book.get(mint);
-        const reserveSol = Number(curve.real_quote_reserves) / LAMPORTS;
-        if (entry === undefined) {
-          if (tape.entriesUsed >= p.maxEntriesPerCoin || now < tape.cooldownUntil) continue;
-          const strength = entrySignal(tape, now, reserveSol);
-          if (strength !== null) candidates.push({ mint, strength });
+        const pos = book.get(mint);
+        const reserve = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL;
+        if (pos === undefined) {
+          if (tape.entriesUsed >= cfg.maxEntriesPerCoin || now < tape.cooldownUntil) continue;
+          const strength = scoreEntry(tape, now, reserve);
+          if (strength !== null) signals.push({ mint, strength });
         } else {
-          if (entry.exitSent || !entry.everFilled) continue;
-          if (entry.spentSol >= p.coinCapSol - p.dustFloorSol) continue;
+          if (pos.exitSent || !pos.everFilled) continue;
+          if (pos.spentSol >= cfg.coinCapSol - cfg.dustFloorSol) continue;
           if (state.positions.get(mint) === undefined) continue;
-          if (reserveSol > p.reserveCeilSol) continue;
+          if (reserve > cfg.reserveCeilSol) continue;
           const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
-          if (price < entry.lastBuyPrice * (1 + p.addStep)) continue;
-          if (recentFlow(tape, now, p.lookback) < 0) continue;
+          if (price < pos.lastBuyPrice * (1 + cfg.addStep)) continue;
+          if (flowOver(tape, now, cfg.lookback) < 0) continue;
           adds.push(mint);
         }
       }
-      // Strongest tape first; mint as a total-order tie-break keeps
-      // the two graded executions identical.
-      candidates.sort((a, b) => b.strength - a.strength || (a.mint < b.mint ? -1 : 1));
+      // Strongest tape first; mint tie-break is a total order, so
+      // the two graded executions stay identical.
+      signals.sort((a, b) => b.strength - a.strength || (a.mint < b.mint ? -1 : 1));
 
       const placeBuy = (mint: Pubkey, wantSol: number): number => {
-        // Stay a margin under the 1%-of-reserve cap: our own order
-        // lands two slots later, after the reserve has moved.
-        const reserveCapSol = (Number(state.maxBuyLamports(mint)) / LAMPORTS) * 0.97;
-        let amount = Math.min(reserveCapSol, wantSol, p.exposureCapSol - exposureSol);
-        if (amount > freeSol - txFeeSol) amount = freeSol - txFeeSol;
-        if (amount < p.dustFloorSol || orders.length >= orderCap) return 0;
+        // Margin under the 1%-of-reserve cap: our order lands two
+        // slots later, after the reserve has moved.
+        const reserveCap = (Number(state.maxBuyLamports(mint)) / LAMPORTS_PER_SOL) * 0.97;
+        let amount = Math.min(reserveCap, wantSol, cfg.exposureCapSol - exposure);
+        if (amount > cash - txFee) amount = cash - txFee;
+        if (amount < cfg.dustFloorSol || orders.length >= orderCap) return 0;
         orders.push({
           side: 'buy',
           mint,
-          quote_lamports: BigInt(Math.floor(amount * LAMPORTS)),
-          max_slippage_bps: p.buySlipBps,
+          quote_lamports: BigInt(Math.floor(amount * LAMPORTS_PER_SOL)),
+          max_slippage_bps: cfg.buySlipBps,
         });
-        freeSol -= amount + txFeeSol;
-        exposureSol += amount;
+        cash -= amount + txFee;
+        exposure += amount;
         return amount;
       };
 
-      // Pyramid adds into proven positions before opening new ones:
-      // the add has already survived the entry gates once.
+      // Adds into proven positions before new probes: an add has
+      // already survived the entry gates once.
       for (const mint of adds) {
         if (orders.length >= orderCap) break;
-        const entry = book.get(mint)!;
+        const pos = book.get(mint)!;
         const curve = state.curves.get(mint)!;
         const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
-        const filled = placeBuy(mint, Math.min(p.addSol, p.coinCapSol - entry.spentSol));
-        if (filled > 0) {
-          entry.spentSol += filled;
-          entry.lastBuyPrice = price;
+        const spent = placeBuy(mint, Math.min(cfg.addSol, cfg.coinCapSol - pos.spentSol));
+        if (spent > 0) {
+          pos.spentSol += spent;
+          pos.lastBuyPrice = price;
         }
       }
-      for (const candidate of candidates) {
+      for (const signal of signals) {
         if (orders.length >= orderCap || slotsLeft <= 0) break;
-        const curve = state.curves.get(candidate.mint)!;
+        const curve = state.curves.get(signal.mint)!;
         const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
-        const filled = placeBuy(candidate.mint, Math.min(p.probeSol, p.coinCapSol));
-        if (filled > 0) {
-          book.set(candidate.mint, {
+        const spent = placeBuy(signal.mint, Math.min(cfg.probeSol, cfg.coinCapSol));
+        if (spent > 0) {
+          book.set(signal.mint, {
             openedSlot: now,
             peakValueSol: 0,
-            spentSol: filled,
+            spentSol: spent,
             lastBuyPrice: price,
             exitSent: false,
             everFilled: false,
           });
-          tapes.get(candidate.mint)!.entriesUsed += 1;
+          tapes.get(signal.mint)!.entriesUsed += 1;
           slotsLeft -= 1;
         }
       }
